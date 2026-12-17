@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Espelhar Celular
+Comment=Espelhe Android e Fire TV Stick no Ubuntu via USB ou Wi-Fi
+Exec=@EXEC@
+Icon=espelhar-celular
+Terminal=false
+Categories=Utility;
+Keywords=scrcpy;android;espelhar;espelhamento;mirror;celular;firetv;fire tv;
+StartupNotify=true
+StartupWMClass=com.felipe.EspelharCelular
