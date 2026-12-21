@@ -27,7 +27,8 @@ The interface is in Brazilian Portuguese.
 - **Fullscreen**: can start fullscreen or toggle it on the Home page or in
   Settings. During a session use **F11** (GNOME shortcut, configurable in
   Settings) or **Alt+F** (scrcpy's native shortcut).
-- **Settings**: resolution, FPS, bitrate, stay awake, turn screen off, always
+- **Settings**: resolution, FPS, bitrate, stay awake, turn screen off, lock the
+  phone when closing the mirroring/disconnecting or exiting the app, always
   on top, fullscreen, F11 shortcut, mouse/keyboard control and gamepad
   forwarding.
 - **Automatic video profiles**: USB uses high quality; Wi-Fi uses 30 fps,

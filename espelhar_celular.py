@@ -37,7 +37,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 APP_ID = "com.felipe.EspelharCelular"
 APP_NAME = "Espelhar Celular"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 
 CONFIG_DIR = Path(GLib.get_user_config_dir()) / "espelhar-celular"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -91,6 +91,7 @@ DEFAULT_CONFIG = {
     "fullscreen": False,
     "control": True,
     "auto_reconnect": True,
+    "lock_on_exit": False,
     "last_ip": "",
     "connect_port": "5555",
     "pair_ip": "",
@@ -299,6 +300,7 @@ def load_config() -> dict:
     for key in (
         "audio", "audio_dup", "stay_awake", "turn_screen_off",
         "always_on_top", "fullscreen", "control", "auto_reconnect", "gamepad",
+        "lock_on_exit",
     ):
         cfg[key] = bool(cfg.get(key))
 
@@ -591,6 +593,15 @@ def detect_gamepads() -> list[str]:
     return found
 
 
+def lock_device_screen(serial: str) -> bool:
+    """Puts the Android screen to sleep (locks the phone) via ADB."""
+    rc, _output = run(
+        [ADB, "-s", serial, "shell", "input", "keyevent", "KEYCODE_SLEEP"],
+        8,
+    )
+    return rc == 0
+
+
 def build_scrcpy_command(
     serial: str,
     cfg: dict,
@@ -755,8 +766,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.active_serial: str | None = None
         self.active_model: str | None = None
         self.active_summary: str = ""
+        self.active_is_tv = False
         self._video_description: str = ""
         self._stopping = False
+        self._closing = False
 
         self._build_ui()
         self._update_saved_endpoint_row()
@@ -1265,6 +1278,13 @@ class MainWindow(Adw.ApplicationWindow):
             "Apagar tela do celular ao espelhar",
             "A tela física fica apagada, mas o espelhamento continua",
             "turn_screen_off",
+        )
+        self._switch_row(
+            behavior_group,
+            "Bloquear celular ao encerrar ou sair",
+            "Desliga a tela do celular ao fechar o espelhamento, "
+            "desconectar o Wi-Fi ou fechar o programa",
+            "lock_on_exit",
         )
         self._switch_row(
             behavior_group,
@@ -2718,6 +2738,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.proc = proc
         self.active_serial = device["serial"]
         self.active_model = model
+        self.active_is_tv = is_tv
         self.active_summary = (
             f"{'Fire TV/TV' if is_tv else 'celular'} • perfil “{label}” • "
             f"{audio_label}"
@@ -2739,9 +2760,12 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_mirror_exit(self, proc: subprocess.Popen, rc: int) -> bool:
         if proc is not self.proc:
             return False
+        serial = self.active_serial
+        was_tv = self.active_is_tv
         self.proc = None
         self.active_serial = None
         self.active_model = None
+        self.active_is_tv = False
         self.active_summary = ""
         self._append_log(f"\n[scrcpy encerrado com código {rc}]\n")
         self._update_status()
@@ -2756,6 +2780,30 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             self._toast("Espelhamento encerrado.")
         self._stopping = False
+        if (
+            self.cfg.get("lock_on_exit")
+            and serial
+            and not was_tv
+            and not self._closing
+        ):
+            self._lock_phone_async(serial)
+        return False
+
+    def _lock_phone_async(self, serial: str) -> None:
+        def worker() -> None:
+            locked = lock_device_screen(serial)
+            GLib.idle_add(self._lock_phone_done, serial, locked)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _lock_phone_done(self, serial: str, locked: bool) -> bool:
+        if locked:
+            self._append_log(f"[celular bloqueado: {serial}]\n")
+            self._toast("Celular bloqueado.")
+        else:
+            self._append_log(
+                f"[não foi possível bloquear o celular: {serial}]\n"
+            )
         return False
 
     def _stop_mirror(self, *_args) -> None:
@@ -3163,6 +3211,10 @@ class MainWindow(Adw.ApplicationWindow):
 
         def worker() -> None:
             output = ""
+            if self.cfg.get("lock_on_exit"):
+                for target in targets:
+                    if lock_device_screen(target):
+                        output += f"{target}: celular bloqueado\n"
             for target in targets:
                 _rc, result = run([ADB, "disconnect", target], 10)
                 output += result
@@ -3736,13 +3788,18 @@ class MainWindow(Adw.ApplicationWindow):
         about.present(self)
 
     def _on_close(self, *_args) -> bool:
+        self._closing = True
         self._save_config()
+        serial = self.active_serial
+        was_tv = self.active_is_tv
         proc = self.proc
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
                 pass
+        if self.cfg.get("lock_on_exit") and serial and not was_tv:
+            lock_device_screen(serial)
         return False
 
 
