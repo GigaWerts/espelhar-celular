@@ -16,9 +16,7 @@ offers an experimental alternative using Bluetooth PAN tethering.
 from __future__ import annotations
 
 import json
-import math
 import os
-import queue
 import re
 import shlex
 import shutil
@@ -27,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from ipaddress import IPv4Network
 from pathlib import Path
@@ -45,10 +44,11 @@ except (ImportError, ValueError):
 
 APP_ID = "com.felipe.EspelharCelular"
 APP_NAME = "Espelhar Celular"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 
 CONFIG_DIR = Path(GLib.get_user_config_dir()) / "espelhar-celular"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+INPUT_DONE_MARKER = "__ESPELHAR_INPUT_DONE__"
 
 RESOLUTIONS = [
     ("Nativa (recomendada)", None),
@@ -859,10 +859,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._gst_failed = False
         self._stage_message: tuple[str, str, str] | None = None
         self._screen_sizes: dict[str, tuple[int, int]] = {}
-        self._input_queue: queue.Queue = queue.Queue()
+        self._input_items: deque[tuple[str, str]] = deque()
+        self._input_cond = threading.Condition()
+        self._input_shell = None
+        self._input_shell_serial: str | None = None
+        self._input_prefix = "input"
+        self._input_prefix_serial: str | None = None
+        self._input_motion_supported = True
+        self._fallback_start: tuple[tuple[int, int], float] | None = None
         self._pointer_down = False
-        self._pointer_start = (0.0, 0.0, 0.0)
-        self._pointer_last = (0.0, 0.0)
+        self._pointer_last_device: tuple[int, int] | None = None
         self._last_mouse = (0.0, 0.0)
         self._app_fullscreen_started = False
         self._css_installed = False
@@ -1817,6 +1823,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self._toast(
                     "A mudança de exibição vale para o próximo espelhamento."
                 )
+        if key == "control" and not value:
+            self._cancel_active_touch(blocking=True)
+            self._clear_pending_input()
         if key == "fullscreen":
             self._sync_fullscreen_toggle(bool(value))
             if value:
@@ -3135,6 +3144,8 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     def _on_gst_error(self, _bus, message) -> None:
+        self._cancel_active_touch(blocking=True)
+        self._clear_pending_input()
         try:
             error, _debug = message.parse_error()
             text = error.message
@@ -3166,7 +3177,6 @@ class MainWindow(Adw.ApplicationWindow):
                 pass
         if hasattr(self, "mirror_picture"):
             self.mirror_picture.set_paintable(None)
-        self._pointer_down = False
         self._show_stage("placeholder")
 
     def _fetch_screen_size(self, serial: str) -> None:
@@ -3217,64 +3227,264 @@ class MainWindow(Adw.ApplicationWindow):
         dy = int(round(ny * (dev_h - 1)))
         return max(0, min(dev_w - 1, dx)), max(0, min(dev_h - 1, dy))
 
-    def _enqueue_input(self, command: str) -> None:
-        if not self.cfg.get("control", True):
+    def _enqueue_input(self, command: str, force: bool = False) -> None:
+        if not force and not self.cfg.get("control", True):
             return
         if not self._embedded_session or not self._is_running():
             return
         serial = self.active_serial
         if not serial:
             return
-        self._input_queue.put((serial, command))
+        self._queue_input(serial, command)
+
+    def _queue_input(self, serial: str, command: str) -> None:
+        with self._input_cond:
+            items = self._input_items
+            if command.startswith("input motionevent MOVE "):
+                if (
+                    items
+                    and items[-1][0] == serial
+                    and items[-1][1].startswith("input motionevent MOVE ")
+                ):
+                    items[-1] = (serial, command)
+                else:
+                    items.append((serial, command))
+            elif command.startswith("input motionevent CANCEL "):
+                while (
+                    items
+                    and items[-1][0] == serial
+                    and items[-1][1].startswith("input motionevent MOVE ")
+                ):
+                    items.pop()
+                items.append((serial, command))
+            else:
+                items.append((serial, command))
+            self._input_cond.notify()
+
+    def _detect_input_backend(self, serial: str) -> None:
+        self._input_prefix_serial = serial
+        rc, output = run([ADB, "-s", serial, "shell", "cmd input 2>&1"], 6)
+        if "motionevent" in output:
+            self._input_prefix = "cmd input"
+            self._input_motion_supported = True
+            return
+        rc, output = run([ADB, "-s", serial, "shell", "input 2>&1"], 6)
+        self._input_prefix = "input"
+        self._input_motion_supported = "motionevent" in output
+
+    def _effective_input_command(self, command: str) -> str:
+        if self._input_prefix == "cmd input" and command.startswith("input "):
+            return "cmd input " + command[len("input "):]
+        return command
+
+    def _ensure_input_shell(self, serial: str):
+        if self._input_prefix_serial != serial:
+            self._detect_input_backend(serial)
+        proc = self._input_shell
+        if (
+            proc is not None
+            and proc.poll() is None
+            and self._input_shell_serial == serial
+        ):
+            return proc
+        self._close_input_shell()
+        try:
+            proc = subprocess.Popen(
+                [ADB, "-s", serial, "shell"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=os.environ.copy(),
+            )
+        except OSError:
+            return None
+        self._input_shell = proc
+        self._input_shell_serial = serial
+        return proc
+
+    def _close_input_shell(self) -> None:
+        proc = self._input_shell
+        self._input_shell = None
+        self._input_shell_serial = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write("exit\n")
+                proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    def _send_input_command(self, serial: str, command: str) -> None:
+        command = self._effective_input_command(command)
+        proc = self._ensure_input_shell(serial)
+        if proc is not None:
+            try:
+                proc.stdin.write(f"{command}; echo {INPUT_DONE_MARKER}\n")
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    if line == "":
+                        break
+                    if line.strip() == INPUT_DONE_MARKER:
+                        return
+            except Exception:
+                pass
+            self._close_input_shell()
+        try:
+            run([ADB, "-s", serial, "shell", command], 3)
+        except Exception:
+            pass
 
     def _input_worker(self) -> None:
         while True:
-            serial, command = self._input_queue.get()
+            with self._input_cond:
+                while not self._input_items:
+                    self._input_cond.wait()
+                serial, command = self._input_items.popleft()
+            self._send_input_command(serial, command)
+
+    def _cancel_active_touch(self, blocking: bool = False) -> None:
+        if not self._pointer_down:
+            return
+        self._pointer_down = False
+        self._fallback_start = None
+        point = self._pointer_last_device or (0, 0)
+        self._pointer_last_device = None
+        if not self._input_motion_supported:
+            return
+        serial = self.active_serial
+        if not serial:
+            return
+        raw_command = f"input motionevent CANCEL {point[0]} {point[1]}"
+        if blocking or not self._is_running():
             try:
-                run([ADB, "-s", serial, "shell", command], 8)
+                run(
+                    [ADB, "-s", serial, "shell",
+                     self._effective_input_command(raw_command)],
+                    2,
+                )
             except Exception:
                 pass
-            finally:
-                self._input_queue.task_done()
+        else:
+            self._queue_input(serial, raw_command)
+
+    def _clear_pending_input(self) -> None:
+        with self._input_cond:
+            self._input_items.clear()
 
     def _on_video_pressed(self, _gesture, _n_press, x, y) -> None:
         if hasattr(self, "mirror_stage"):
             self.mirror_stage.grab_focus()
-        if not self._embedded_session or not self.cfg.get("control", True):
+        if (
+            not self._embedded_session
+            or not self.cfg.get("control", True)
+            or not self._is_running()
+        ):
+            return
+        if self._pointer_down:
+            self._cancel_active_touch(blocking=True)
+        point = self._video_point(x, y)
+        if point is None:
             return
         self._pointer_down = True
-        self._pointer_start = (x, y, time.monotonic())
+        self._pointer_last_device = point
         self._last_mouse = (x, y)
+        if not self._input_motion_supported:
+            self._fallback_start = (point, time.monotonic())
+            return
+        self._enqueue_input(f"input motionevent DOWN {point[0]} {point[1]}")
 
     def _on_video_motion(self, _controller, x, y) -> None:
         self._last_mouse = (x, y)
+        if (
+            not self._pointer_down
+            or not self._embedded_session
+            or not self.cfg.get("control", True)
+            or not self._is_running()
+        ):
+            return
+        point = self._video_point(x, y)
+        if point is None or point == self._pointer_last_device:
+            return
+        self._pointer_last_device = point
+        if not self._input_motion_supported:
+            return
+        self._enqueue_input(f"input motionevent MOVE {point[0]} {point[1]}")
 
     def _on_video_released(self, _gesture, _n_press, x, y) -> None:
         if not self._pointer_down:
             return
         self._pointer_down = False
-        if not self._embedded_session or not self.cfg.get("control", True):
+        point = None
+        if self._embedded_session and self._is_running():
+            point = self._video_point(x, y)
+        if point is None:
+            point = self._pointer_last_device
+        self._pointer_last_device = None
+        serial = self.active_serial
+        if point is None or not serial:
+            self._fallback_start = None
             return
-        start_x, start_y, started = self._pointer_start
-        p1 = self._video_point(start_x, start_y)
-        if p1 is None:
-            return
-        p2 = self._video_point(x, y) or p1
-        elapsed = int((time.monotonic() - started) * 1000)
-        distance = math.hypot(x - start_x, y - start_y)
-        if distance < 12:
-            if elapsed >= 550:
-                duration = min(max(elapsed, 550), 2000)
-                self._enqueue_input(
-                    f"input swipe {p1[0]} {p1[1]} {p1[0]} {p1[1]} {duration}"
-                )
+        running = self._is_running() and self._embedded_session
+        if not self._input_motion_supported:
+            start = self._fallback_start
+            self._fallback_start = None
+            if start is None:
+                return
+            start_point, started = start
+            elapsed = int((time.monotonic() - started) * 1000)
+            if (
+                abs(point[0] - start_point[0])
+                + abs(point[1] - start_point[1])
+                < 24
+            ):
+                if elapsed >= 550:
+                    duration = min(max(elapsed, 550), 2000)
+                    command = (
+                        f"input swipe {start_point[0]} {start_point[1]} "
+                        f"{start_point[0]} {start_point[1]} {duration}"
+                    )
+                else:
+                    command = f"input tap {start_point[0]} {start_point[1]}"
             else:
-                self._enqueue_input(f"input tap {p1[0]} {p1[1]}")
+                duration = min(max(elapsed, 120), 1800)
+                command = (
+                    f"input swipe {start_point[0]} {start_point[1]} "
+                    f"{point[0]} {point[1]} {duration}"
+                )
+            if running:
+                self._queue_input(serial, command)
+            else:
+                try:
+                    run(
+                        [ADB, "-s", serial, "shell",
+                         self._effective_input_command(command)],
+                        3,
+                    )
+                except Exception:
+                    pass
+            return
+        command = f"input motionevent UP {point[0]} {point[1]}"
+        if running:
+            # Always release the active touch, even if control was toggled off
+            # in the middle of the gesture.
+            self._queue_input(serial, command)
         else:
-            duration = min(max(elapsed, 120), 1800)
-            self._enqueue_input(
-                f"input swipe {p1[0]} {p1[1]} {p2[0]} {p2[1]} {duration}"
-            )
+            try:
+                run(
+                    [ADB, "-s", serial, "shell",
+                     self._effective_input_command(command)],
+                    8,
+                )
+            except Exception:
+                pass
 
     def _on_video_scroll(self, _controller, _dx, dy) -> bool:
         if not self._embedded_session or not self.cfg.get("control", True):
@@ -3454,6 +3664,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         if use_embedded:
             self._stop_embedded_pipeline()
+            self._clear_pending_input()
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -3485,6 +3696,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._stage_message = None
         self._app_fullscreen_started = False
         if use_embedded:
+            # Warm up the persistent input shell while the video pipeline starts.
+            self._queue_input(device["serial"], "true")
             self._set_mirror_title(model)
             self._stage_message = (
                 "video-display-symbolic",
@@ -3524,6 +3737,9 @@ class MainWindow(Adw.ApplicationWindow):
             return False
         serial = self.active_serial
         was_tv = self.active_is_tv
+        was_stopping = self._stopping
+        self._cancel_active_touch(blocking=True)
+        self._clear_pending_input()
         self._stop_embedded_pipeline()
         self._embedded_session = False
         self._v4l2_device = None
@@ -3556,7 +3772,7 @@ class MainWindow(Adw.ApplicationWindow):
             and serial
             and not was_tv
             and not self._closing
-            and (rc == 0 or self._stopping)
+            and (rc == 0 or was_stopping)
         ):
             self._lock_phone_async(serial)
         return False
@@ -3585,6 +3801,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._stopping = True
         self.stop_btn.set_sensitive(False)
         self._append_log("Encerrando espelhamento…\n")
+        self._cancel_active_touch(blocking=True)
+        self._clear_pending_input()
         if self._embedded_session:
             self._stage_message = (
                 "media-playback-stop-symbolic",
@@ -4573,8 +4791,11 @@ class MainWindow(Adw.ApplicationWindow):
         serial = self.active_serial
         was_tv = self.active_is_tv
         proc = self.proc
+        self._cancel_active_touch(blocking=True)
+        self._clear_pending_input()
         self._stop_embedded_pipeline()
         self._embedded_session = False
+        self._close_input_shell()
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()

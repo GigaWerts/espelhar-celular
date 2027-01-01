@@ -18,10 +18,13 @@ The interface is in Brazilian Portuguese.
   channel stays enabled (but has no window) so device-side options such as
   turning the screen off and staying awake keep working; viewer input still
   comes from ADB.
-- **Basic control in embedded mode**: click/tap, long press, swipe, mouse
-  wheel scrolling and basic keyboard input are sent through ADB (`input`).
-  Full scrcpy control, clipboard sync, multi-touch, gamepad forwarding and
-  scrcpy shortcuts are only available in native window mode.
+- **Basic control in embedded mode**: real-time touch events are sent via ADB
+  (`input motionevent DOWN/MOVE/UP`) over a persistent shell, with pending
+  moves coalesced. Click/tap, long press, drag/swipe, mouse wheel scrolling and
+  basic keyboard input work without waiting for the pointer to be released.
+  Devices without `motionevent` fall back to tap/swipe commands. Full scrcpy
+  control, clipboard sync, multi-touch, gamepad forwarding and scrcpy shortcuts
+  are only available in native window mode.
 - **Native window mode**: turn off **Vídeo embutido nesta janela** in Settings
   to keep the old separate scrcpy window with complete mouse/keyboard/gamepad
   control. The settings sidebar remains in the app window.
