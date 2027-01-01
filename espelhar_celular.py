@@ -45,7 +45,7 @@ except (ImportError, ValueError):
 
 APP_ID = "com.felipe.EspelharCelular"
 APP_NAME = "Espelhar Celular"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 
 CONFIG_DIR = Path(GLib.get_user_config_dir()) / "espelhar-celular"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -690,7 +690,10 @@ def build_scrcpy_command(
         "--window-title", f"Espelhar — {model}",
     ]
     if embedded:
-        cmd.extend(["--no-window", "--no-control"])
+        # Control stays enabled because scrcpy requires it for device-side
+        # actions such as --turn-screen-off and --stay-awake. With --no-window
+        # there is no scrcpy input window; the embedded viewer uses ADB input.
+        cmd.append("--no-window")
         if v4l2_device:
             cmd.append(f"--v4l2-sink={v4l2_device}")
     if params["audio"]:
@@ -3553,6 +3556,7 @@ class MainWindow(Adw.ApplicationWindow):
             and serial
             and not was_tv
             and not self._closing
+            and (rc == 0 or self._stopping)
         ):
             self._lock_phone_async(serial)
         return False

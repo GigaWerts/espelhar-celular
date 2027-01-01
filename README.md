@@ -14,7 +14,10 @@ The interface is in Brazilian Portuguese.
   to a v4l2loopback device, then rendered inside the app with GStreamer
   `gtk4paintablesink`. Audio is still played by scrcpy. Requires a free
   v4l2loopback device and GStreamer GTK4. If either is unavailable, the app
-  automatically falls back to the native scrcpy window.
+  automatically falls back to the native scrcpy window. scrcpy's control
+  channel stays enabled (but has no window) so device-side options such as
+  turning the screen off and staying awake keep working; viewer input still
+  comes from ADB.
 - **Basic control in embedded mode**: click/tap, long press, swipe, mouse
   wheel scrolling and basic keyboard input are sent through ADB (`input`).
   Full scrcpy control, clipboard sync, multi-touch, gamepad forwarding and
