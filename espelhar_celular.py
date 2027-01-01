@@ -16,7 +16,9 @@ offers an experimental alternative using Bluetooth PAN tethering.
 from __future__ import annotations
 
 import json
+import math
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -35,9 +37,15 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
+try:
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+except (ImportError, ValueError):
+    Gst = None
+
 APP_ID = "com.felipe.EspelharCelular"
 APP_NAME = "Espelhar Celular"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 CONFIG_DIR = Path(GLib.get_user_config_dir()) / "espelhar-celular"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -89,6 +97,7 @@ DEFAULT_CONFIG = {
     "turn_screen_off": False,
     "always_on_top": False,
     "fullscreen": False,
+    "embedded": True,
     "control": True,
     "auto_reconnect": True,
     "lock_on_exit": False,
@@ -299,8 +308,8 @@ def load_config() -> dict:
 
     for key in (
         "audio", "audio_dup", "stay_awake", "turn_screen_off",
-        "always_on_top", "fullscreen", "control", "auto_reconnect", "gamepad",
-        "lock_on_exit",
+        "always_on_top", "fullscreen", "embedded", "control", "auto_reconnect",
+        "gamepad", "lock_on_exit",
     ):
         cfg[key] = bool(cfg.get(key))
 
@@ -602,6 +611,68 @@ def lock_device_screen(serial: str) -> bool:
     return rc == 0
 
 
+def find_loopback_device() -> str | None:
+    """Return a free v4l2loopback device node, or None if none is available."""
+    base = Path("/sys/class/video4linux")
+    candidates: list[str] = []
+    if base.is_dir():
+        for entry in sorted(base.glob("video*")):
+            try:
+                name = (entry / "name").read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip().lower()
+            except OSError:
+                continue
+            if not any(
+                marker in name
+                for marker in ("loopback", "virtual camera", "dummy video")
+            ):
+                continue
+            dev = f"/dev/{entry.name}"
+            if os.path.exists(dev) and os.access(dev, os.R_OK | os.W_OK):
+                candidates.append(dev)
+    for dev in candidates:
+        rc, _output = run(["fuser", "-s", dev], 2)
+        if rc != 0:
+            return dev
+    return None
+
+
+def embedded_view_available() -> tuple[bool, str]:
+    """Check GStreamer/v4l2loopback prerequisites for the embedded viewer.
+
+    Returns (True, device_path) when ready, otherwise (False, reason).
+    """
+    if Gst is None:
+        return False, "GStreamer Python bindings (python3-gst-1.0) are missing"
+    try:
+        Gst.init(None)
+        if Gst.ElementFactory.find("gtk4paintablesink") is None:
+            return (
+                False,
+                "GStreamer plugin gtk4paintablesink (gstreamer1.0-gtk4) is missing",
+            )
+    except Exception as exc:
+        return False, f"GStreamer is unavailable: {exc}"
+    device = find_loopback_device()
+    if not device:
+        return False, "no free v4l2loopback device (OBS Virtual Camera) was found"
+    return True, device
+
+
+def get_screen_size(serial: str) -> tuple[int, int] | None:
+    """Return the device's current logical screen size in pixels."""
+    rc, output = run([ADB, "-s", serial, "shell", "wm", "size"], 8)
+    if rc != 0:
+        return None
+    match = re.search(r"Override size:\s*(\d+)x(\d+)", output)
+    if not match:
+        match = re.search(r"Physical size:\s*(\d+)x(\d+)", output)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
 def build_scrcpy_command(
     serial: str,
     cfg: dict,
@@ -609,6 +680,8 @@ def build_scrcpy_command(
     is_network: bool = False,
     is_tv: bool = False,
     sdk: int | None = None,
+    embedded: bool = False,
+    v4l2_device: str | None = None,
 ) -> list[str]:
     params = resolve_video_params(cfg, is_network, is_tv, sdk)
     cmd = [
@@ -616,6 +689,10 @@ def build_scrcpy_command(
         "-s", serial,
         "--window-title", f"Espelhar — {model}",
     ]
+    if embedded:
+        cmd.extend(["--no-window", "--no-control"])
+        if v4l2_device:
+            cmd.append(f"--v4l2-sink={v4l2_device}")
     if params["audio"]:
         if sdk is not None:
             cmd.append("--require-audio")
@@ -639,15 +716,16 @@ def build_scrcpy_command(
         cmd.append("--stay-awake")
     if cfg["turn_screen_off"] and not is_tv:
         cmd.append("--turn-screen-off")
-    if cfg["always_on_top"]:
-        cmd.append("--always-on-top")
-    if cfg["fullscreen"]:
-        cmd.append("--fullscreen")
-    if not cfg["control"]:
-        cmd.append("--no-control")
-    if cfg["gamepad"] and (sdk is None or sdk >= 31):
-        # Creates a virtual HID controller on the device and forwards the PC gamepad.
-        cmd.append("--gamepad=uhid")
+    if not embedded:
+        if cfg["always_on_top"]:
+            cmd.append("--always-on-top")
+        if cfg["fullscreen"]:
+            cmd.append("--fullscreen")
+        if not cfg["control"]:
+            cmd.append("--no-control")
+        if cfg["gamepad"] and (sdk is None or sdk >= 31):
+            # Creates a virtual HID controller on the device and forwards the PC gamepad.
+            cmd.append("--gamepad=uhid")
     return cmd
 
 
@@ -724,8 +802,8 @@ def icon_button(label: str, icon_name: str, css: str | None = None) -> Gtk.Butto
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application):
         super().__init__(application=app, title=APP_NAME)
-        self.set_default_size(980, 780)
-        self.set_size_request(760, 560)
+        self.set_default_size(1280, 900)
+        self.set_size_request(860, 540)
 
         self.cfg = load_config()
         self.devices: list[dict] = []
@@ -770,35 +848,125 @@ class MainWindow(Adw.ApplicationWindow):
         self._video_description: str = ""
         self._stopping = False
         self._closing = False
+        self._syncing_sidebar = False
+        self._embedded_session = False
+        self._v4l2_device: str | None = None
+        self._gst_pipeline = None
+        self._gst_bus = None
+        self._gst_failed = False
+        self._stage_message: tuple[str, str, str] | None = None
+        self._screen_sizes: dict[str, tuple[int, int]] = {}
+        self._input_queue: queue.Queue = queue.Queue()
+        self._pointer_down = False
+        self._pointer_start = (0.0, 0.0, 0.0)
+        self._pointer_last = (0.0, 0.0)
+        self._last_mouse = (0.0, 0.0)
+        self._app_fullscreen_started = False
+        self._css_installed = False
 
         self._build_ui()
         self._update_saved_endpoint_row()
         self._update_firetv_saved_row()
         self._refresh_dependency_ui()
+        self._update_embedded_ui()
         self._refresh_devices()
         GLib.timeout_add_seconds(4, self._poll_devices)
         self.connect("close-request", self._on_close)
+        threading.Thread(target=self._input_worker, daemon=True).start()
 
     # -- UI construction ---------------------------------------------------
 
+    def _install_css(self) -> None:
+        if self._css_installed:
+            return
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        provider = Gtk.CssProvider()
+        provider.load_from_data(
+            b"""
+            .mirror-stage { background-color: #000000; }
+            .mirror-picture { background-color: #000000; }
+            .mirror-placeholder-icon { color: #ffffff; opacity: 0.85; }
+            .mirror-placeholder-title { color: #ffffff; font-size: 1.5em; font-weight: 700; }
+            .mirror-placeholder-sub { color: #b8b8b8; }
+            """
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self._css_installed = True
+
     def _build_ui(self) -> None:
+        self._install_css()
         self.toasts = Adw.ToastOverlay()
         toolbar = Adw.ToolbarView()
         self.toasts.set_child(toolbar)
         self.set_content(self.toasts)
 
         self.stack = Adw.ViewStack()
-        self.stack.add_titled(self._build_home_page(), "inicio", "Início")
-        self.stack.add_titled(self._build_wifi_page(), "wifi", "Wi-Fi")
-        self.stack.add_titled(self._build_firetv_page(), "firetv", "Fire TV")
-        self.stack.add_titled(self._build_bluetooth_page(), "bluetooth", "Bluetooth")
-        self.stack.add_titled(self._build_settings_page(), "ajustes", "Ajustes")
+        self.stack.add_titled_with_icon(
+            self._build_home_page(), "inicio", "Início", "go-home-symbolic"
+        )
+        self.stack.add_titled_with_icon(
+            self._build_wifi_page(), "wifi", "Wi-Fi", "network-wireless-symbolic"
+        )
+        self.stack.add_titled_with_icon(
+            self._build_firetv_page(), "firetv", "Fire TV", "tv-symbolic"
+        )
+        self.stack.add_titled_with_icon(
+            self._build_bluetooth_page(),
+            "bluetooth",
+            "Bluetooth",
+            "bluetooth-symbolic",
+        )
+        self.stack.add_titled_with_icon(
+            self._build_settings_page(),
+            "ajustes",
+            "Ajustes",
+            "emblem-system-symbolic",
+        )
+        self.stack.set_hexpand(True)
+        self.stack.set_vexpand(True)
 
-        header = Adw.HeaderBar()
+        # Settings sidebar embedded in the same window as the mirror stage.
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sidebar.set_size_request(360, -1)
+        sidebar.add_css_class("settings-sidebar")
+        sidebar_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sidebar_header.set_margin_top(10)
+        sidebar_header.set_margin_bottom(8)
+        sidebar_header.set_margin_start(12)
+        sidebar_header.set_margin_end(12)
+        sidebar_title = Gtk.Label(label="Configurações", xalign=0)
+        sidebar_title.add_css_class("title-5")
+        sidebar_title.set_hexpand(True)
+        sidebar_header.append(sidebar_title)
+        sidebar.append(sidebar_header)
+
         switcher = Adw.ViewSwitcher()
         switcher.set_stack(self.stack)
-        switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
-        header.set_title_widget(switcher)
+        switcher.set_policy(Adw.ViewSwitcherPolicy.NARROW)
+        switcher.set_halign(Gtk.Align.CENTER)
+        switcher.set_margin_bottom(8)
+        sidebar.append(switcher)
+        sidebar.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        sidebar.append(self.stack)
+
+        self.split_view = Adw.OverlaySplitView()
+        self.split_view.set_sidebar(sidebar)
+        self.split_view.set_content(self._build_mirror_stage())
+        self.split_view.set_sidebar_position(Gtk.PackType.END)
+        self.split_view.set_min_sidebar_width(360)
+        self.split_view.set_max_sidebar_width(420)
+        self.split_view.set_show_sidebar(True)
+        self.split_view.connect(
+            "notify::show-sidebar", self._on_sidebar_visibility_changed
+        )
+
+        header = Adw.HeaderBar()
+        self.header_title = Adw.WindowTitle(title=APP_NAME)
+        header.set_title_widget(self.header_title)
 
         menu = Gio.Menu()
         menu.append("Sobre o Espelhar Celular", "win.about")
@@ -808,18 +976,117 @@ class MainWindow(Adw.ApplicationWindow):
         menu_button.set_tooltip_text("Menu")
         header.pack_end(menu_button)
 
+        self.sidebar_toggle = Gtk.ToggleButton()
+        self.sidebar_toggle.set_icon_name("emblem-system-symbolic")
+        self.sidebar_toggle.set_tooltip_text(
+            "Mostrar/ocultar a barra de configurações"
+        )
+        self.sidebar_toggle.set_active(True)
+        self.sidebar_toggle.connect("toggled", self._on_sidebar_toggle)
+        header.pack_end(self.sidebar_toggle)
+
         about_action = Gio.SimpleAction.new("about", None)
         about_action.connect("activate", self._show_about)
         self.add_action(about_action)
 
         toolbar.add_top_bar(header)
-        toolbar.set_content(self.stack)
+        toolbar.set_content(self.split_view)
 
         theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
         if theme.has_icon("espelhar-celular"):
             self.set_icon_name("espelhar-celular")
         else:
             self.set_icon_name("phone")
+
+    def _build_mirror_stage(self) -> Gtk.Widget:
+        """Black, phone-centered stage with the embedded GStreamer video."""
+        self.mirror_stage = Gtk.Overlay()
+        self.mirror_stage.add_css_class("mirror-stage")
+        self.mirror_stage.set_hexpand(True)
+        self.mirror_stage.set_vexpand(True)
+        self.mirror_stage.set_focusable(True)
+
+        self.stage_stack = Gtk.Stack()
+        self.stage_stack.set_hexpand(True)
+        self.stage_stack.set_vexpand(True)
+        self.stage_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stage_stack.set_transition_duration(150)
+
+        placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        placeholder.set_halign(Gtk.Align.CENTER)
+        placeholder.set_valign(Gtk.Align.CENTER)
+        placeholder.set_margin_top(32)
+        placeholder.set_margin_bottom(32)
+        placeholder.set_margin_start(32)
+        placeholder.set_margin_end(32)
+        self.stage_icon = Gtk.Image.new_from_icon_name("phone-symbolic")
+        self.stage_icon.set_pixel_size(80)
+        self.stage_icon.set_halign(Gtk.Align.CENTER)
+        self.stage_icon.add_css_class("mirror-placeholder-icon")
+        self.stage_title = Gtk.Label()
+        self.stage_title.add_css_class("mirror-placeholder-title")
+        self.stage_title.set_wrap(True)
+        self.stage_title.set_justify(Gtk.Justification.CENTER)
+        self.stage_title.set_max_width_chars(40)
+        self.stage_sub = Gtk.Label()
+        self.stage_sub.add_css_class("mirror-placeholder-sub")
+        self.stage_sub.set_wrap(True)
+        self.stage_sub.set_justify(Gtk.Justification.CENTER)
+        self.stage_sub.set_max_width_chars(48)
+        placeholder.append(self.stage_icon)
+        placeholder.append(self.stage_title)
+        placeholder.append(self.stage_sub)
+
+        self.mirror_picture = Gtk.Picture()
+        self.mirror_picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.mirror_picture.set_can_shrink(True)
+        self.mirror_picture.set_hexpand(True)
+        self.mirror_picture.set_vexpand(True)
+        self.mirror_picture.add_css_class("mirror-picture")
+
+        self.stage_stack.add_named(placeholder, "placeholder")
+        self.stage_stack.add_named(self.mirror_picture, "video")
+        self.mirror_stage.set_child(self.stage_stack)
+        self.stage_stack.set_visible_child_name("placeholder")
+
+        click = Gtk.GestureClick()
+        click.set_button(1)
+        click.connect("pressed", self._on_video_pressed)
+        click.connect("released", self._on_video_released)
+        self.mirror_picture.add_controller(click)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_video_motion)
+        self.mirror_picture.add_controller(motion)
+
+        scroll = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.VERTICAL
+        )
+        scroll.connect("scroll", self._on_video_scroll)
+        self.mirror_picture.add_controller(scroll)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self._on_video_key)
+        self.mirror_stage.add_controller(key)
+
+        self._set_stage_message(
+            "phone-symbolic", "Procurando dispositivos…", ""
+        )
+        return self.mirror_stage
+
+    def _on_sidebar_toggle(self, button: Gtk.ToggleButton) -> None:
+        if self._syncing_sidebar:
+            return
+        self.split_view.set_show_sidebar(button.get_active())
+
+    def _on_sidebar_visibility_changed(
+        self, split_view: Adw.OverlaySplitView, _pspec
+    ) -> None:
+        if not hasattr(self, "sidebar_toggle"):
+            return
+        self._syncing_sidebar = True
+        self.sidebar_toggle.set_active(split_view.get_show_sidebar())
+        self._syncing_sidebar = False
 
     def _page_scroller(self, child: Gtk.Widget) -> Gtk.ScrolledWindow:
         clamp = Adw.Clamp()
@@ -832,11 +1099,11 @@ class MainWindow(Adw.ApplicationWindow):
         return scroller
 
     def _build_home_page(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        box.set_margin_top(28)
-        box.set_margin_bottom(28)
-        box.set_margin_start(24)
-        box.set_margin_end(24)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
 
         # Status card
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -921,16 +1188,17 @@ class MainWindow(Adw.ApplicationWindow):
         actions.append(self.stop_btn)
         box.append(actions)
 
-        hint = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hint = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         hint.set_halign(Gtk.Align.START)
-        wifi_link = Gtk.Button(label="Configurar conexão Wi-Fi")
-        wifi_link.add_css_class("flat")
+        hint_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        wifi_link = icon_button("Wi-Fi", "network-wireless-symbolic", "flat")
+        wifi_link.set_tooltip_text("Configurar conexão Wi-Fi")
         wifi_link.connect("clicked", lambda *_: self._switch_page("wifi"))
-        hint.append(wifi_link)
-        firetv_link = Gtk.Button(label="Conectar Fire TV")
-        firetv_link.add_css_class("flat")
+        hint_row.append(wifi_link)
+        firetv_link = icon_button("Fire TV", "tv-symbolic", "flat")
+        firetv_link.set_tooltip_text("Conectar Fire TV")
         firetv_link.connect("clicked", lambda *_: self._switch_page("firetv"))
-        hint.append(firetv_link)
+        hint_row.append(firetv_link)
 
         self.fullscreen_toggle = Gtk.ToggleButton()
         self.fullscreen_toggle.add_css_class("flat")
@@ -948,7 +1216,8 @@ class MainWindow(Adw.ApplicationWindow):
             "Durante a sessão, use F11 (ou Alt+F na janela do scrcpy)."
         )
         self.fullscreen_toggle.connect("toggled", self._on_fullscreen_toggle)
-        hint.append(self.fullscreen_toggle)
+        hint_row.append(self.fullscreen_toggle)
+        hint.append(hint_row)
         box.append(hint)
 
         # Log
@@ -1211,6 +1480,22 @@ class MainWindow(Adw.ApplicationWindow):
     def _build_settings_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
 
+        display_group = Adw.PreferencesGroup()
+        display_group.set_title("Exibição")
+        display_group.set_description(
+            "O vídeo embutido mostra o aparelho dentro desta janela usando "
+            "v4l2loopback + GStreamer, com toque, arrasto, rolagem e teclado "
+            "básicos via ADB. Para controle completo, gamepad e atalhos do "
+            "scrcpy, desligue esta opção e use a janela nativa."
+        )
+        self.embedded_row = self._switch_row(
+            display_group,
+            "Vídeo embutido nesta janela",
+            "Mostra o espelhamento ao lado da barra de configurações",
+            "embedded",
+        )
+        page.add(display_group)
+
         audio_group = Adw.PreferencesGroup()
         audio_group.set_title("Áudio")
         audio_group.set_description(
@@ -1286,7 +1571,7 @@ class MainWindow(Adw.ApplicationWindow):
             "desconectar o Wi-Fi ou fechar o programa",
             "lock_on_exit",
         )
-        self._switch_row(
+        self.always_on_top_row = self._switch_row(
             behavior_group,
             "Janela sempre no topo",
             "Mantém a janela do celular sobre as demais",
@@ -1295,8 +1580,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.fullscreen_row = self._switch_row(
             behavior_group,
             "Iniciar em tela cheia",
-            "Abre o scrcpy em tela cheia (F11/Alt+F alternam). "
-            "No NVIDIA + Wayland, pode travar o GNOME; prefira modo janela.",
+            "Abre o espelhamento em tela cheia (F11 alterna).",
             "fullscreen",
         )
 
@@ -1317,7 +1601,7 @@ class MainWindow(Adw.ApplicationWindow):
                 "changed::toggle-fullscreen", self._sync_f11_row
             )
         behavior_group.add(self.f11_row)
-        self._switch_row(
+        self.control_row = self._switch_row(
             behavior_group,
             "Permitir controle por mouse e teclado",
             "Clique e digite no celular pela janela do scrcpy",
@@ -1524,6 +1808,12 @@ class MainWindow(Adw.ApplicationWindow):
             self._update_profile_rows()
         if key == "gamepad":
             self._update_gamepad_subtitle()
+        if key == "embedded":
+            self._update_embedded_ui()
+            if self._is_running():
+                self._toast(
+                    "A mudança de exibição vale para o próximo espelhamento."
+                )
         if key == "fullscreen":
             self._sync_fullscreen_toggle(bool(value))
             if value:
@@ -1538,6 +1828,68 @@ class MainWindow(Adw.ApplicationWindow):
             self._maybe_auto_reconnect(force=True)
             self._maybe_auto_reconnect_tv(force=True)
         save_config(self.cfg)
+
+    def _update_embedded_ui(self) -> None:
+        if not hasattr(self, "embedded_row"):
+            return
+        embedded = bool(self.cfg.get("embedded", True))
+        if embedded:
+            available, info = embedded_view_available()
+            if available:
+                self.embedded_row.set_subtitle(
+                    "Mostra o espelhamento ao lado da barra de configurações"
+                )
+            else:
+                self.embedded_row.set_subtitle(
+                    f"Indisponível ({info}); a janela nativa do scrcpy será usada"
+                )
+        else:
+            self.embedded_row.set_subtitle(
+                "Usa a janela separada do scrcpy com controle completo"
+            )
+        if hasattr(self, "always_on_top_row"):
+            if embedded:
+                self.always_on_top_row.set_sensitive(False)
+                self.always_on_top_row.set_subtitle(
+                    "Disponível apenas no modo janela nativa do scrcpy"
+                )
+            else:
+                self.always_on_top_row.set_sensitive(True)
+                self.always_on_top_row.set_subtitle(
+                    "Mantém a janela do celular sobre as demais"
+                )
+        if hasattr(self, "fullscreen_row"):
+            if embedded:
+                self.fullscreen_row.set_subtitle(
+                    "Abre a janela do app em tela cheia (F11 alterna). "
+                    "No NVIDIA + Wayland, pode travar o GNOME; prefira modo janela."
+                )
+            else:
+                self.fullscreen_row.set_subtitle(
+                    "Abre o scrcpy em tela cheia (F11/Alt+F alternam). "
+                    "No NVIDIA + Wayland, pode travar o GNOME; prefira modo janela."
+                )
+        if hasattr(self, "control_row"):
+            if embedded:
+                self.control_row.set_subtitle(
+                    "Toque, arrasto, rolagem e teclado básicos via ADB no vídeo embutido"
+                )
+            else:
+                self.control_row.set_subtitle(
+                    "Clique e digite no celular pela janela do scrcpy"
+                )
+        if hasattr(self, "fullscreen_toggle"):
+            if embedded:
+                self.fullscreen_toggle.set_tooltip_text(
+                    "Iniciar a janela do app em tela cheia. "
+                    "Durante a sessão, use F11."
+                )
+            else:
+                self.fullscreen_toggle.set_tooltip_text(
+                    "Iniciar o espelhamento em tela cheia. "
+                    "Durante a sessão, use F11 (ou Alt+F na janela do scrcpy)."
+                )
+        self._update_gamepad_subtitle()
 
     def _update_profile_rows(self) -> None:
         """Enables each control according to the profile actually applied."""
@@ -1722,6 +2074,60 @@ class MainWindow(Adw.ApplicationWindow):
         self.status_title.set_text(title)
         self.status_sub.set_text(subtitle)
 
+    def _show_stage(self, name: str) -> None:
+        if hasattr(self, "stage_stack"):
+            self.stage_stack.set_visible_child_name(name)
+
+    def _apply_stage_message(self, message: tuple[str, str, str]) -> None:
+        icon_name, title, subtitle = message
+        self.stage_icon.set_from_icon_name(icon_name)
+        self.stage_title.set_text(title)
+        self.stage_sub.set_text(subtitle)
+        self.stage_sub.set_visible(bool(subtitle))
+        self._show_stage("placeholder")
+
+    def _set_stage_message(
+        self, icon_name: str, title: str, subtitle: str
+    ) -> None:
+        if not hasattr(self, "stage_stack"):
+            return
+        message = (icon_name, title, subtitle)
+        self._stage_message = message
+        self._apply_stage_message(message)
+
+    def _update_stage_placeholder_from_status(self) -> None:
+        if not hasattr(self, "stage_stack"):
+            return
+        if self._is_running():
+            if self._embedded_session:
+                if self._gst_pipeline is not None and not self._gst_failed:
+                    self._show_stage("video")
+                    return
+                if self._stage_message:
+                    self._apply_stage_message(self._stage_message)
+                    return
+                self._set_stage_message(
+                    "video-display-symbolic",
+                    f"Iniciando {self.active_model or 'espelhamento'}…",
+                    "Preparando o vídeo embutido",
+                )
+            else:
+                self._set_stage_message(
+                    "video-display-symbolic",
+                    f"Espelhando {self.active_model or 'aparelho'}",
+                    "O vídeo e o controle estão abertos na janela separada "
+                    "do scrcpy.",
+                )
+            return
+        if self._gst_failed and self._stage_message:
+            self._apply_stage_message(self._stage_message)
+            return
+        self._set_stage_message(
+            "phone-symbolic",
+            self.status_title.get_text(),
+            self.status_sub.get_text(),
+        )
+
     def _toast(self, message: str) -> None:
         toast = Adw.Toast.new(message)
         toast.set_timeout(4)
@@ -1757,6 +2163,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _switch_page(self, name: str) -> None:
         self.stack.set_visible_child_name(name)
+        if hasattr(self, "split_view"):
+            self.split_view.set_show_sidebar(True)
         if name == "wifi" and not self._mdns_attempted:
             self._mdns_attempted = True
             self._discover_mdns()
@@ -2498,6 +2906,14 @@ class MainWindow(Adw.ApplicationWindow):
         """Shows in Settings which controllers are connected to the computer."""
         if not hasattr(self, "gamepad_row"):
             return
+        if self.cfg.get("embedded", True):
+            self.gamepad_row.set_sensitive(False)
+            self.gamepad_row.set_subtitle(
+                "Disponível apenas no modo janela nativa do scrcpy "
+                "(controle completo)"
+            )
+            return
+        self.gamepad_row.set_sensitive(True)
         pads = detect_gamepads()
         if pads:
             self.gamepad_row.set_subtitle(
@@ -2515,6 +2931,10 @@ class MainWindow(Adw.ApplicationWindow):
             )
 
     def _update_status(self) -> None:
+        self._update_status_content()
+        self._update_stage_placeholder_from_status()
+
+    def _update_status_content(self) -> None:
         self._update_profile_rows()
         self._update_gamepad_subtitle()
         if self._is_running():
@@ -2646,6 +3066,287 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             self.start_btn.set_tooltip_text("Iniciar o espelhamento")
 
+    # -- embedded viewer and basic ADB input --------------------------------
+
+    def _start_embedded_pipeline(self) -> bool:
+        if (
+            not self._embedded_session
+            or self._gst_pipeline is not None
+            or self._gst_failed
+        ):
+            return False
+        if self.proc is None or self.proc.poll() is not None:
+            return False
+        if Gst is None or not self._v4l2_device:
+            self._gst_failed = True
+            self._stage_message = (
+                "dialog-warning-symbolic",
+                "Vídeo embutido indisponível",
+                "GStreamer ou v4l2loopback não está disponível.",
+            )
+            self._update_stage_placeholder_from_status()
+            return False
+        pipeline = None
+        try:
+            Gst.init(None)
+            pipeline = Gst.parse_launch(
+                f"v4l2src device={self._v4l2_device} ! videoconvert ! "
+                "gtk4paintablesink name=sink"
+            )
+            sink = pipeline.get_by_name("sink")
+            if sink is None:
+                raise RuntimeError("gtk4paintablesink not found")
+            paintable = sink.get_property("paintable")
+            self.mirror_picture.set_paintable(paintable)
+            bus = pipeline.get_bus()
+            bus.add_signal_watch()
+            bus.connect("message::error", self._on_gst_error)
+            self._gst_pipeline = pipeline
+            self._gst_bus = bus
+            self._gst_failed = False
+            self._stage_message = None
+            pipeline.set_state(Gst.State.PLAYING)
+            self._show_stage("video")
+            self._append_log(
+                f"[vídeo embutido: {self._v4l2_device}]\n"
+            )
+        except Exception as exc:
+            if pipeline is not None:
+                try:
+                    pipeline.set_state(Gst.State.NULL)
+                except Exception:
+                    pass
+            self._gst_pipeline = None
+            self._gst_bus = None
+            self._gst_failed = True
+            self._stage_message = (
+                "dialog-warning-symbolic",
+                "Falha ao iniciar o vídeo embutido",
+                "Veja o Registro; o áudio do aparelho continua ativo.",
+            )
+            self._append_log(f"[erro no vídeo embutido: {exc}]\n")
+            self._update_stage_placeholder_from_status()
+            self._toast(
+                "Não foi possível exibir o vídeo embutido. Veja o Registro."
+            )
+        return False
+
+    def _on_gst_error(self, _bus, message) -> None:
+        try:
+            error, _debug = message.parse_error()
+            text = error.message
+        except Exception:
+            text = "erro desconhecido"
+        self._append_log(f"[erro no vídeo embutido: {text}]\n")
+        self._stop_embedded_pipeline()
+        self._gst_failed = True
+        self._stage_message = (
+            "dialog-warning-symbolic",
+            "Falha no vídeo embutido",
+            "Pare e inicie novamente; se persistir, use o modo janela nativa "
+            "nas configurações.",
+        )
+        self._update_stage_placeholder_from_status()
+        self._toast("O vídeo embutido falhou. Veja o Registro.")
+
+    def _stop_embedded_pipeline(self) -> None:
+        pipeline = self._gst_pipeline
+        bus = self._gst_bus
+        self._gst_pipeline = None
+        self._gst_bus = None
+        if pipeline is not None:
+            try:
+                if bus is not None:
+                    bus.remove_signal_watch()
+                pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+        if hasattr(self, "mirror_picture"):
+            self.mirror_picture.set_paintable(None)
+        self._pointer_down = False
+        self._show_stage("placeholder")
+
+    def _fetch_screen_size(self, serial: str) -> None:
+        size = get_screen_size(serial)
+        if size:
+            self._screen_sizes[serial] = size
+
+    def _effective_screen_size(self) -> tuple[int, int] | None:
+        serial = self.active_serial or ""
+        size = self._screen_sizes.get(serial)
+        if size is None:
+            return None
+        if hasattr(self, "mirror_picture"):
+            paintable = self.mirror_picture.get_paintable()
+            if paintable is not None:
+                iw = paintable.get_intrinsic_width()
+                ih = paintable.get_intrinsic_height()
+                if iw > 0 and ih > 0 and ((iw > ih) != (size[0] > size[1])):
+                    return size[1], size[0]
+        return size
+
+    def _video_point(self, x: float, y: float) -> tuple[int, int] | None:
+        if not self._embedded_session or not self._is_running():
+            return None
+        if not hasattr(self, "mirror_picture"):
+            return None
+        paintable = self.mirror_picture.get_paintable()
+        if paintable is None:
+            return None
+        iw = paintable.get_intrinsic_width()
+        ih = paintable.get_intrinsic_height()
+        pw = self.mirror_picture.get_width()
+        ph = self.mirror_picture.get_height()
+        if iw <= 0 or ih <= 0 or pw <= 0 or ph <= 0:
+            return None
+        scale = min(pw / iw, ph / ih)
+        dw, dh = iw * scale, ih * scale
+        ox, oy = (pw - dw) / 2.0, (ph - dh) / 2.0
+        if x < ox or x > ox + dw or y < oy or y > oy + dh:
+            return None
+        nx = (x - ox) / dw
+        ny = (y - oy) / dh
+        size = self._effective_screen_size()
+        if size is None:
+            size = (iw, ih)
+        dev_w, dev_h = size
+        dx = int(round(nx * (dev_w - 1)))
+        dy = int(round(ny * (dev_h - 1)))
+        return max(0, min(dev_w - 1, dx)), max(0, min(dev_h - 1, dy))
+
+    def _enqueue_input(self, command: str) -> None:
+        if not self.cfg.get("control", True):
+            return
+        if not self._embedded_session or not self._is_running():
+            return
+        serial = self.active_serial
+        if not serial:
+            return
+        self._input_queue.put((serial, command))
+
+    def _input_worker(self) -> None:
+        while True:
+            serial, command = self._input_queue.get()
+            try:
+                run([ADB, "-s", serial, "shell", command], 8)
+            except Exception:
+                pass
+            finally:
+                self._input_queue.task_done()
+
+    def _on_video_pressed(self, _gesture, _n_press, x, y) -> None:
+        if hasattr(self, "mirror_stage"):
+            self.mirror_stage.grab_focus()
+        if not self._embedded_session or not self.cfg.get("control", True):
+            return
+        self._pointer_down = True
+        self._pointer_start = (x, y, time.monotonic())
+        self._last_mouse = (x, y)
+
+    def _on_video_motion(self, _controller, x, y) -> None:
+        self._last_mouse = (x, y)
+
+    def _on_video_released(self, _gesture, _n_press, x, y) -> None:
+        if not self._pointer_down:
+            return
+        self._pointer_down = False
+        if not self._embedded_session or not self.cfg.get("control", True):
+            return
+        start_x, start_y, started = self._pointer_start
+        p1 = self._video_point(start_x, start_y)
+        if p1 is None:
+            return
+        p2 = self._video_point(x, y) or p1
+        elapsed = int((time.monotonic() - started) * 1000)
+        distance = math.hypot(x - start_x, y - start_y)
+        if distance < 12:
+            if elapsed >= 550:
+                duration = min(max(elapsed, 550), 2000)
+                self._enqueue_input(
+                    f"input swipe {p1[0]} {p1[1]} {p1[0]} {p1[1]} {duration}"
+                )
+            else:
+                self._enqueue_input(f"input tap {p1[0]} {p1[1]}")
+        else:
+            duration = min(max(elapsed, 120), 1800)
+            self._enqueue_input(
+                f"input swipe {p1[0]} {p1[1]} {p2[0]} {p2[1]} {duration}"
+            )
+
+    def _on_video_scroll(self, _controller, _dx, dy) -> bool:
+        if not self._embedded_session or not self.cfg.get("control", True):
+            return False
+        point = self._video_point(*self._last_mouse)
+        if point is None:
+            return False
+        delta = int(max(-240.0, min(240.0, dy * 120.0)))
+        if delta == 0:
+            return True
+        size = self._effective_screen_size()
+        dev_h = size[1] if size else point[1] + abs(delta) + 1
+        y_start = max(0, min(dev_h - 1, point[1] + delta))
+        y_end = max(0, min(dev_h - 1, point[1] - delta))
+        if y_start == y_end:
+            return True
+        self._enqueue_input(
+            f"input swipe {point[0]} {y_start} {point[0]} {y_end} 160"
+        )
+        return True
+
+    def _on_video_key(self, _controller, keyval, _keycode, state) -> bool:
+        if (
+            not self._embedded_session
+            or not self._is_running()
+            or not self.cfg.get("control", True)
+        ):
+            return False
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if mods & (
+            Gdk.ModifierType.CONTROL_MASK
+            | Gdk.ModifierType.ALT_MASK
+            | Gdk.ModifierType.SUPER_MASK
+        ):
+            return False
+        name = Gdk.keyval_name(keyval)
+        key_map = {
+            "Escape": "KEYCODE_BACK",
+            "Return": "KEYCODE_ENTER",
+            "KP_Enter": "KEYCODE_ENTER",
+            "BackSpace": "KEYCODE_DEL",
+            "Tab": "KEYCODE_TAB",
+            "Delete": "KEYCODE_FORWARD_DEL",
+            "Home": "KEYCODE_MOVE_HOME",
+            "End": "KEYCODE_MOVE_END",
+            "Page_Up": "KEYCODE_PAGE_UP",
+            "Page_Down": "KEYCODE_PAGE_DOWN",
+            "Up": "KEYCODE_DPAD_UP",
+            "Down": "KEYCODE_DPAD_DOWN",
+            "Left": "KEYCODE_DPAD_LEFT",
+            "Right": "KEYCODE_DPAD_RIGHT",
+            "space": "KEYCODE_SPACE",
+        }
+        if name in key_map:
+            self._enqueue_input(f"input keyevent {key_map[name]}")
+            return True
+        codepoint = Gdk.keyval_to_unicode(keyval)
+        if codepoint and 32 <= codepoint < 127:
+            char = chr(codepoint)
+            if char != " ":
+                self._enqueue_input(f"input text {shlex.quote(char)}")
+                return True
+        return False
+
+    def _set_mirror_title(self, model: str) -> None:
+        title = f"Espelhar — {model}"
+        self.set_title(title)
+        if hasattr(self, "header_title"):
+            self.header_title.set_title(title)
+
+    def _reset_window_title(self) -> None:
+        self.set_title(APP_NAME)
+        if hasattr(self, "header_title"):
+            self.header_title.set_title(APP_NAME)
+
     # -- mirroring ---------------------------------------------------------
 
     def _is_running(self) -> bool:
@@ -2672,6 +3373,18 @@ class MainWindow(Adw.ApplicationWindow):
         info = self.info_cache.get(device["serial"], {})
         sdk = info.get("sdk")
         is_tv = self._device_is_tv(device)
+        use_embedded = bool(self.cfg.get("embedded", True))
+        v4l2_device: str | None = None
+        if use_embedded:
+            available, detail = embedded_view_available()
+            if available:
+                v4l2_device = detail
+            else:
+                use_embedded = False
+                self._toast(
+                    f"Vídeo embutido indisponível: {detail}. "
+                    "Usando a janela nativa do scrcpy."
+                )
         if (
             not is_tv
             and self.cfg["audio"]
@@ -2685,7 +3398,7 @@ class MainWindow(Adw.ApplicationWindow):
             )
             self._switch_page("ajustes")
             return
-        if self.cfg["gamepad"] and sdk and sdk < 31:
+        if not use_embedded and self.cfg["gamepad"] and sdk and sdk < 31:
             self._toast(
                 "Encaminhar controle do PC exige Android 12+. "
                 "Iniciando sem encaminhar o controle."
@@ -2699,7 +3412,14 @@ class MainWindow(Adw.ApplicationWindow):
             params["profile"],
         )
         cmd = build_scrcpy_command(
-            device["serial"], self.cfg, model, is_network, is_tv, sdk
+            device["serial"],
+            self.cfg,
+            model,
+            is_network,
+            is_tv,
+            sdk,
+            embedded=use_embedded,
+            v4l2_device=v4l2_device,
         )
         readable = " ".join(shlex.quote(part) for part in cmd)
         transport = "Wi-Fi" if is_network else "USB"
@@ -2718,8 +3438,19 @@ class MainWindow(Adw.ApplicationWindow):
             f"{params['max_fps'] or 'fps do aparelho'} • "
             f"{audio_label}\n"
         )
+        if use_embedded:
+            self._append_log(
+                f"Modo: vídeo embutido ({v4l2_device}); controle básico via ADB.\n"
+            )
+            if self.cfg.get("gamepad"):
+                self._append_log(
+                    "Controle do PC: indisponível no vídeo embutido; use o "
+                    "modo janela nativa do scrcpy.\n"
+                )
         self._append_log(f"$ {readable}\n")
 
+        if use_embedded:
+            self._stop_embedded_pipeline()
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -2730,6 +3461,8 @@ class MainWindow(Adw.ApplicationWindow):
                 env=scrcpy_env(),
             )
         except OSError as exc:
+            self._embedded_session = False
+            self._v4l2_device = None
             self._append_log(f"Erro ao iniciar scrcpy: {exc}\n")
             self.log_expander.set_expanded(True)
             self._toast(f"Não foi possível iniciar o scrcpy: {exc}")
@@ -2741,8 +3474,32 @@ class MainWindow(Adw.ApplicationWindow):
         self.active_is_tv = is_tv
         self.active_summary = (
             f"{'Fire TV/TV' if is_tv else 'celular'} • perfil “{label}” • "
-            f"{audio_label}"
+            f"{audio_label} • {'vídeo embutido' if use_embedded else 'janela nativa'}"
         )
+        self._embedded_session = use_embedded
+        self._v4l2_device = v4l2_device
+        self._gst_failed = False
+        self._stage_message = None
+        self._app_fullscreen_started = False
+        if use_embedded:
+            self._set_mirror_title(model)
+            self._stage_message = (
+                "video-display-symbolic",
+                f"Iniciando {model}…",
+                "Preparando o vídeo embutido",
+            )
+            self._apply_stage_message(self._stage_message)
+            threading.Thread(
+                target=self._fetch_screen_size,
+                args=(device["serial"],),
+                daemon=True,
+            ).start()
+            GLib.timeout_add(1500, self._start_embedded_pipeline)
+            if self.cfg.get("fullscreen"):
+                self.fullscreen()
+                self._app_fullscreen_started = True
+        else:
+            self._reset_window_title()
         self._stopping = False
         threading.Thread(target=self._read_scrcpy, args=(proc,), daemon=True).start()
         self._update_status()
@@ -2753,6 +3510,8 @@ class MainWindow(Adw.ApplicationWindow):
             if proc.stdout is not None:
                 for line in proc.stdout:
                     GLib.idle_add(self._append_log, line)
+                    if self._embedded_session and "v4l2 sink started" in line:
+                        GLib.idle_add(self._start_embedded_pipeline)
         finally:
             rc = proc.wait()
             GLib.idle_add(self._on_mirror_exit, proc, rc)
@@ -2762,6 +3521,15 @@ class MainWindow(Adw.ApplicationWindow):
             return False
         serial = self.active_serial
         was_tv = self.active_is_tv
+        self._stop_embedded_pipeline()
+        self._embedded_session = False
+        self._v4l2_device = None
+        self._gst_failed = False
+        self._stage_message = None
+        if self._app_fullscreen_started:
+            self._app_fullscreen_started = False
+            self.unfullscreen()
+        self._reset_window_title()
         self.proc = None
         self.active_serial = None
         self.active_model = None
@@ -2813,6 +3581,14 @@ class MainWindow(Adw.ApplicationWindow):
         self._stopping = True
         self.stop_btn.set_sensitive(False)
         self._append_log("Encerrando espelhamento…\n")
+        if self._embedded_session:
+            self._stage_message = (
+                "media-playback-stop-symbolic",
+                "Encerrando espelhamento…",
+                "",
+            )
+            self._stop_embedded_pipeline()
+            self._apply_stage_message(self._stage_message)
 
         def worker() -> None:
             try:
@@ -3793,6 +4569,8 @@ class MainWindow(Adw.ApplicationWindow):
         serial = self.active_serial
         was_tv = self.active_is_tv
         proc = self.proc
+        self._stop_embedded_pipeline()
+        self._embedded_session = False
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -3810,6 +4588,14 @@ class EspelharApp(Adw.Application):
             flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
         )
         self.window: MainWindow | None = None
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        if Gst is not None:
+            try:
+                Gst.init(None)
+            except Exception:
+                pass
 
     def do_activate(self) -> None:
         if self.window is None:
@@ -3835,6 +4621,12 @@ def cli_check(bench: bool = False) -> None:
     if adb_path:
         _rc, output = run([adb_path, "version"], 5)
         print(f"  {output.splitlines()[0] if output else 'sem versão'}")
+    emb_ok, emb_detail = embedded_view_available()
+    use_embedded = bool(cfg.get("embedded", True)) and emb_ok
+    emb_state = "disponível" if emb_ok else "indisponível"
+    print(f"Vídeo embutido: {emb_state} — {emb_detail}")
+    if cfg.get("embedded", True) and not emb_ok:
+        print("  → usando a janela nativa do scrcpy como fallback")
 
     devices, output = list_devices()
     print("\nDispositivos:")
@@ -3897,9 +4689,13 @@ def cli_check(bench: bool = False) -> None:
                             device["is_network"],
                             is_tv,
                             sdk,
+                            embedded=use_embedded,
+                            v4l2_device=emb_detail if use_embedded else None,
                         )
                     )
                 )
+                if use_embedded:
+                    print(f"    Modo: vídeo embutido ({emb_detail})")
                 if bench:
                     mbps, error = measure_link_mbps(device["serial"])
                     if mbps > 0:

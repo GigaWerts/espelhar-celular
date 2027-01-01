@@ -7,6 +7,21 @@ The interface is in Brazilian Portuguese.
 
 ## Features
 
+- **Single-window layout**: the mirrored device is shown on a black stage in
+  the same window as a collapsible settings sidebar (gear button in the title
+  bar). While mirroring, the window title becomes `Espelhar — <model>`.
+- **Embedded video (default)**: scrcpy is run headless and its video is sent
+  to a v4l2loopback device, then rendered inside the app with GStreamer
+  `gtk4paintablesink`. Audio is still played by scrcpy. Requires a free
+  v4l2loopback device and GStreamer GTK4. If either is unavailable, the app
+  automatically falls back to the native scrcpy window.
+- **Basic control in embedded mode**: click/tap, long press, swipe, mouse
+  wheel scrolling and basic keyboard input are sent through ADB (`input`).
+  Full scrcpy control, clipboard sync, multi-touch, gamepad forwarding and
+  scrcpy shortcuts are only available in native window mode.
+- **Native window mode**: turn off **Vídeo embutido nesta janela** in Settings
+  to keep the old separate scrcpy window with complete mouse/keyboard/gamepad
+  control. The settings sidebar remains in the app window.
 - **USB**: detects the device, shows model and Android version, and starts with
   one click.
 - **Wi-Fi via USB**: enables ADB on port 5555, discovers the phone IP and
@@ -25,12 +40,14 @@ The interface is in Brazilian Portuguese.
   the phone (Android 13+). Audio capture requires Android 11+ and is disabled
   automatically on older devices.
 - **Fullscreen**: can start fullscreen or toggle it on the Home page or in
-  Settings. During a session use **F11** (GNOME shortcut, configurable in
-  Settings) or **Alt+F** (scrcpy's native shortcut).
+  Settings. In embedded mode it makes the app window itself fullscreen (F11
+  toggles it). In native window mode it starts scrcpy fullscreen; use **F11**
+  (GNOME shortcut, configurable in Settings) or **Alt+F** (scrcpy's native
+  shortcut).
 - **Settings**: resolution, FPS, bitrate, stay awake, turn screen off, lock the
-  phone when closing the mirroring/disconnecting or exiting the app, always
-  on top, fullscreen, F11 shortcut, mouse/keyboard control and gamepad
-  forwarding.
+  phone when closing the mirroring/disconnecting or exiting the app, display
+  mode (embedded or native), always on top (native mode), fullscreen, F11
+  shortcut, mouse/keyboard control and gamepad forwarding (native mode).
 - **Automatic video profiles**: USB uses high quality; Wi-Fi uses 30 fps,
   4 Mbps and H.264 to avoid stuttering.
 - **Connection test**: measures the real ADB channel throughput and tells you
@@ -46,10 +63,30 @@ The interface is in Brazilian Portuguese.
 - Python 3 with PyGObject, GTK 4 and libadwaita (already present on Ubuntu
   26.04)
 - `scrcpy` 3.0+ (audio requires Android 11+) and `adb`
+- For embedded video: GStreamer GTK4 paintable sink (`gstreamer1.0-gtk4`,
+  GStreamer GI typelibs and the `v4l2src`/`videoconvert` plugins) plus a free
+  v4l2loopback device (for example, the **OBS Virtual Camera** device created
+  by OBS Studio, usually `/dev/video2`).
 
 ```bash
-sudo apt install scrcpy adb
+sudo apt install scrcpy adb gstreamer1.0-gtk4 gstreamer1.0-plugins-good \
+  gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0
 ```
+
+If no free v4l2loopback device exists, start OBS Studio once (or load
+`v4l2loopback`) and reopen the app. Without it, the app uses the native scrcpy
+window. To keep the device available after every reboot, load the module at
+boot:
+
+```bash
+echo v4l2loopback | sudo tee /etc/modules-load.d/espelhar-celular.conf
+echo 'options v4l2loopback video_nr=2 card_label="OBS Virtual Camera" exclusive_caps=1' \
+  | sudo tee /etc/modprobe.d/espelhar-celular-v4l2loopback.conf
+```
+
+The module is loaded with the same label OBS uses, so OBS Studio's virtual
+camera keeps working. If OBS is actually using the device, the app detects it
+is busy and falls back to the native window.
 
 ## Running
 
@@ -65,6 +102,28 @@ Or install the launcher in the applications menu and on the desktop:
 ```
 
 Then search for **Espelhar Celular** in the applications menu.
+
+## Layout
+
+The app opens in a single window with two areas:
+
+- **Mirror stage** (left): a black area where the device video is centered
+  with its original aspect ratio. When nothing is being mirrored it shows the
+  current connection status.
+- **Settings sidebar** (right, embedded): the same tabs as before (Início,
+  Wi-Fi, Fire TV, Bluetooth, Ajustes) with icon-only navigation at the top.
+  Use the gear button in the title bar to show or hide the sidebar; when
+  hidden, the mirror stage fills the window.
+
+In embedded mode the window title changes to `Espelhar — <model>` while a
+session is active. Click the video once to give it keyboard focus. Click/tap,
+long press, drag and mouse wheel are translated to coordinates on the device;
+Escape sends Back and other common keys are mapped to Android key events.
+Long-press the video for a long tap; drag for a swipe. This is basic control,
+not a touch-accurate replacement for scrcpy's native control. For full control
+(including gamepad), turn off **Vídeo embutido nesta janela** in
+**Ajustes → Exibição** and start again: scrcpy opens its own window and the
+app's sidebar stays available.
 
 ## First USB connection
 
@@ -253,7 +312,9 @@ connection.
 
 Preferences are stored in `~/.config/espelhar-celular/config.json`. The phone
 and Fire TV endpoints are saved under `last_ip`/`connect_port` and
-`firetv_ip`/`firetv_port` respectively.
+`firetv_ip`/`firetv_port` respectively. The `embedded` key selects the
+single-window embedded viewer (`true`, default) or the separate native scrcpy
+window (`false`).
 
 ## Credits
 
@@ -262,6 +323,9 @@ and Fire TV endpoints are saved under `last_ip`/`connect_port` and
 - ADB: Android Open Source Project, Google/Android contributors (Apache License
   2.0).
 - UI toolkit: GTK 4 and libadwaita (LGPL-2.1+).
+- Video rendering: GStreamer and the `gtk4paintablesink` plugin from
+  gst-plugins-rs (MPL-2.0 / LGPL).
+- Virtual camera device: v4l2loopback (GPL-2.0).
 - Fire TV and Amazon are trademarks of Amazon.com, Inc. or its affiliates.
 - Android is a trademark of Google LLC. All other brands, names and characters
   mentioned belong to their respective owners; this project is not affiliated
