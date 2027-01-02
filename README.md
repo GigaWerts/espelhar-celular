@@ -71,8 +71,9 @@ The interface is in Brazilian Portuguese.
 - `scrcpy` 3.0+ (audio requires Android 11+) and `adb`
 - For embedded video: GStreamer GTK4 paintable sink (`gstreamer1.0-gtk4`,
   GStreamer GI typelibs and the `v4l2src`/`videoconvert` plugins) plus a free
-  v4l2loopback device (for example, the **OBS Virtual Camera** device created
-  by OBS Studio, usually `/dev/video2`).
+  v4l2loopback device. The app prefers its own dedicated device
+  (`Espelhar_Virtual_Camera`, usually `/dev/video10`) and falls back to other
+  free loopback devices such as OBS Virtual Camera.
 
 ```bash
 sudo apt install scrcpy adb gstreamer1.0-gtk4 gstreamer1.0-plugins-good \
@@ -81,18 +82,19 @@ sudo apt install scrcpy adb gstreamer1.0-gtk4 gstreamer1.0-plugins-good \
 
 If no free v4l2loopback device exists, start OBS Studio once (or load
 `v4l2loopback`) and reopen the app. Without it, the app uses the native scrcpy
-window. To keep the device available after every reboot, load the module at
-boot:
+window. To keep a dedicated device available after every reboot, load the
+module at boot:
 
 ```bash
 echo v4l2loopback | sudo tee /etc/modules-load.d/espelhar-celular.conf
-echo 'options v4l2loopback video_nr=2 card_label="OBS Virtual Camera" exclusive_caps=1' \
+echo 'options v4l2loopback devices=1 video_nr=10 card_label=Espelhar_Virtual_Camera exclusive_caps=1' \
   | sudo tee /etc/modprobe.d/espelhar-celular-v4l2loopback.conf
 ```
 
-The module is loaded with the same label OBS uses, so OBS Studio's virtual
-camera keeps working. If OBS is actually using the device, the app detects it
-is busy and falls back to the native window.
+This creates `/dev/video10` named `Espelhar_Virtual_Camera` and leaves the
+other v4l2loopback slots available for OBS Studio to create its own virtual
+camera when needed. If the dedicated device is busy, the app falls back to
+another free loopback device or to the native window.
 
 ## Running
 
@@ -312,7 +314,13 @@ connection.
   Settings.
 - **Diagnostics**: `./espelhar_celular.py --check` shows scrcpy, adb, devices,
   Wi-Fi IP, profile, Fire TV endpoint and the command that would be used.
-  `--bench` also measures throughput.
+  `--bench` also measures throughput. The app also appends its internal log to
+  `~/.cache/espelhar-celular/app.log`.
+- **Embedded video fails**: the app prefers its dedicated
+  `Espelhar_Virtual_Camera` loopback device (`/dev/video10`), so OBS Studio can
+  keep its own camera on `/dev/video2`. If the embedded pipeline still fails,
+  the app automatically reopens the device in the native scrcpy window and
+  records the reason in the log file above.
 
 ## Configuration
 

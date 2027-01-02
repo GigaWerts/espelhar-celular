@@ -44,10 +44,12 @@ except (ImportError, ValueError):
 
 APP_ID = "com.felipe.EspelharCelular"
 APP_NAME = "Espelhar Celular"
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 
 CONFIG_DIR = Path(GLib.get_user_config_dir()) / "espelhar-celular"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+LOG_DIR = Path(GLib.get_user_cache_dir()) / "espelhar-celular"
+LOG_FILE = LOG_DIR / "app.log"
 INPUT_DONE_MARKER = "__ESPELHAR_INPUT_DONE__"
 
 RESOLUTIONS = [
@@ -612,9 +614,9 @@ def lock_device_screen(serial: str) -> bool:
 
 
 def find_loopback_device() -> str | None:
-    """Return a free v4l2loopback device node, or None if none is available."""
+    """Return a free v4l2loopback device node, preferring the app's own one."""
     base = Path("/sys/class/video4linux")
-    candidates: list[str] = []
+    candidates: list[tuple[int, str]] = []
     if base.is_dir():
         for entry in sorted(base.glob("video*")):
             try:
@@ -625,13 +627,20 @@ def find_loopback_device() -> str | None:
                 continue
             if not any(
                 marker in name
-                for marker in ("loopback", "virtual camera", "dummy video")
+                for marker in (
+                    "loopback", "virtual camera", "virtual_camera",
+                    "dummy video", "espelhar",
+                )
             ):
                 continue
             dev = f"/dev/{entry.name}"
             if os.path.exists(dev) and os.access(dev, os.R_OK | os.W_OK):
-                candidates.append(dev)
-    for dev in candidates:
+                # Prefer the dedicated "Espelhar..." device over other
+                # v4l2loopback devices (for example, OBS Virtual Camera).
+                rank = 0 if "espelhar" in name else 1
+                candidates.append((rank, dev))
+    candidates.sort()
+    for _rank, dev in candidates:
         rc, _output = run(["fuser", "-s", dev], 2)
         if rc != 0:
             return dev
@@ -857,6 +866,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._gst_pipeline = None
         self._gst_bus = None
         self._gst_failed = False
+        self._fallback_native_pending = False
         self._stage_message: tuple[str, str, str] | None = None
         self._screen_sizes: dict[str, tuple[int, int]] = {}
         self._input_items: deque[tuple[str, str]] = deque()
@@ -873,7 +883,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._app_fullscreen_started = False
         self._css_installed = False
 
+        self._prepare_log_file()
         self._build_ui()
+        self._append_log(
+            f"--- sessão iniciada em {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
+        )
         self._update_saved_endpoint_row()
         self._update_firetv_saved_row()
         self._refresh_dependency_ui()
@@ -2145,11 +2159,24 @@ class MainWindow(Adw.ApplicationWindow):
         toast.set_timeout(4)
         self.toasts.add_toast(toast)
 
+    def _prepare_log_file(self) -> None:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > 300_000:
+                LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
+        except OSError:
+            pass
+
     def _append_log(self, text: str) -> bool:
         if not text:
             return False
         if not text.endswith("\n"):
             text += "\n"
+        try:
+            with LOG_FILE.open("a", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            pass
         end = self.log_buffer.get_end_iter()
         self.log_buffer.insert(end, text)
         count = self.log_buffer.get_char_count()
@@ -3144,6 +3171,8 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     def _on_gst_error(self, _bus, message) -> None:
+        if self._closing:
+            return
         self._cancel_active_touch(blocking=True)
         self._clear_pending_input()
         try:
@@ -3154,14 +3183,21 @@ class MainWindow(Adw.ApplicationWindow):
         self._append_log(f"[erro no vídeo embutido: {text}]\n")
         self._stop_embedded_pipeline()
         self._gst_failed = True
-        self._stage_message = (
-            "dialog-warning-symbolic",
-            "Falha no vídeo embutido",
-            "Pare e inicie novamente; se persistir, use o modo janela nativa "
-            "nas configurações.",
-        )
-        self._update_stage_placeholder_from_status()
-        self._toast("O vídeo embutido falhou. Veja o Registro.")
+        if self._is_running():
+            self._fallback_native_pending = True
+            self._stage_message = (
+                "dialog-warning-symbolic",
+                "Falha no vídeo embutido",
+                "Abrindo na janela nativa do scrcpy…",
+            )
+            self._update_stage_placeholder_from_status()
+            self._stop_mirror()
+        else:
+            self._fallback_native_pending = False
+            self._toast(
+                "Vídeo embutido falhou; abrindo na janela nativa do scrcpy."
+            )
+            GLib.timeout_add(250, self._fallback_to_native)
 
     def _stop_embedded_pipeline(self) -> None:
         pipeline = self._gst_pipeline
@@ -3565,9 +3601,12 @@ class MainWindow(Adw.ApplicationWindow):
     def _is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def _start_mirror(self, *_args) -> None:
+    def _start_mirror(
+        self, *_args, force_native: bool = False
+    ) -> None:
         if self._is_running():
             return
+        self._fallback_native_pending = False
         if not command_exists(SCRCPY):
             self._toast("scrcpy não encontrado. Instale em Ajustes → Dependências.")
             self._switch_page("ajustes")
@@ -3586,7 +3625,9 @@ class MainWindow(Adw.ApplicationWindow):
         info = self.info_cache.get(device["serial"], {})
         sdk = info.get("sdk")
         is_tv = self._device_is_tv(device)
-        use_embedded = bool(self.cfg.get("embedded", True))
+        use_embedded = (
+            False if force_native else bool(self.cfg.get("embedded", True))
+        )
         v4l2_device: str | None = None
         if use_embedded:
             available, detail = embedded_view_available()
@@ -3721,6 +3762,10 @@ class MainWindow(Adw.ApplicationWindow):
         self._update_status()
         self._update_ready_state()
 
+    def _fallback_to_native(self) -> bool:
+        self._start_mirror(force_native=True)
+        return False
+
     def _read_scrcpy(self, proc: subprocess.Popen) -> None:
         try:
             if proc.stdout is not None:
@@ -3738,6 +3783,23 @@ class MainWindow(Adw.ApplicationWindow):
         serial = self.active_serial
         was_tv = self.active_is_tv
         was_stopping = self._stopping
+        was_embedded = self._embedded_session
+        had_pipeline = self._gst_pipeline is not None
+        was_gst_failed = self._gst_failed
+        fallback_pending = self._fallback_native_pending
+        self._fallback_native_pending = False
+        should_fallback = (
+            not self._closing
+            and (
+                fallback_pending
+                or (
+                    was_embedded
+                    and not had_pipeline
+                    and not was_gst_failed
+                    and not was_stopping
+                )
+            )
+        )
         self._cancel_active_touch(blocking=True)
         self._clear_pending_input()
         self._stop_embedded_pipeline()
@@ -3757,6 +3819,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._append_log(f"\n[scrcpy encerrado com código {rc}]\n")
         self._update_status()
         self._update_ready_state()
+        if should_fallback:
+            self._append_log(
+                "Fallback: abrindo na janela nativa do scrcpy.\n"
+            )
+            self._toast(
+                "Vídeo embutido falhou; abrindo na janela nativa do scrcpy."
+            )
+            self._stopping = False
+            GLib.timeout_add(300, self._fallback_to_native)
+            return False
         if self._stopping:
             self._toast("Espelhamento encerrado.")
         elif rc != 0:
@@ -4933,6 +5005,7 @@ def cli_check(bench: bool = False) -> None:
     print(f"\nFire TV salvo: {cfg.get('firetv_ip') or 'nenhum'}"
           f":{cfg.get('firetv_port') or '5555'}")
     print(f"Configuração: {CONFIG_FILE}")
+    print(f"Log do app:   {LOG_FILE}")
 
 
 def main() -> None:
